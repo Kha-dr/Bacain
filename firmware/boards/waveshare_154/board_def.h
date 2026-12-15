@@ -253,6 +253,7 @@ extern "C" {
     BOARD_EPD_RST_PIN, \
     BOARD_EPD_DC_PIN, \
     BOARD_EPD_CS_PIN, \
+    BOARD_EPD_BUSY_PIN, \
     BOARD_BTN_UP_PIN, \
     BOARD_BTN_DOWN_PIN \
 }

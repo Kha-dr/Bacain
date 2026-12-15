@@ -320,7 +320,7 @@ void app_main(void)
 
     esp_pm_config_t pm = {
         .max_freq_mhz = 240,
-        .min_freq_mhz = 80, // APB stays 80 MHz: SPI/UART unaffected
+        .min_freq_mhz = 40, // XTAL 40 MHz idle; SPI/UART/BLE acquire APB_FREQ_MAX locks when active
         .light_sleep_enable = true,
     };
     esp_err_t pm_err = esp_pm_configure(&pm);

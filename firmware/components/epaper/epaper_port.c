@@ -9,6 +9,10 @@
 #include "driver/spi_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_attr.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 #if CONFIG_PM_ENABLE
 #include "esp_pm.h"
@@ -62,6 +66,24 @@ static inline void epd_pm_lock(void) {}
 static inline void epd_pm_unlock(void) {}
 #endif
 
+#ifndef BOARD_EPD_BUSY_ACTIVE_LVL
+#define BOARD_EPD_BUSY_ACTIVE_LVL 1
+#endif
+#define EPD_BUSY_IDLE_INTR ((BOARD_EPD_BUSY_ACTIVE_LVL) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL)
+
+static SemaphoreHandle_t s_busy_sem = NULL;
+static bool s_busy_isr_installed = false;
+
+static void IRAM_ATTR epd_busy_isr(void *arg) {
+    (void)arg;
+    gpio_intr_disable((gpio_num_t)EPD_BUSY_PIN);
+    BaseType_t high_task_wakeup = pdFALSE;
+    if (s_busy_sem != NULL) {
+        xSemaphoreGiveFromISR(s_busy_sem, &high_task_wakeup);
+        portYIELD_FROM_ISR(high_task_wakeup);
+    }
+}
+
 static void epaper_gpio_init(void) {
     gpio_reset_pin(EPD_RST_PIN);
     gpio_reset_pin(EPD_DC_PIN);
@@ -82,6 +104,22 @@ static void epaper_gpio_init(void) {
     gpio_conf.pin_bit_mask = ((uint64_t) 0x01 << EPD_BUSY_PIN);
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
+    if (s_busy_sem == NULL) {
+        s_busy_sem = xSemaphoreCreateBinary();
+        assert(s_busy_sem != NULL);
+    }
+    if (!s_busy_isr_installed) {
+        esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+            ESP_ERROR_CHECK(isr_err);
+        }
+        ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)EPD_BUSY_PIN, epd_busy_isr, NULL));
+        ESP_ERROR_CHECK(gpio_set_intr_type((gpio_num_t)EPD_BUSY_PIN, EPD_BUSY_IDLE_INTR));
+        ESP_ERROR_CHECK(gpio_intr_disable((gpio_num_t)EPD_BUSY_PIN));
+        ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup());
+        s_busy_isr_installed = true;
+    }
+
     epaper_rst_1();
 }
 
@@ -98,7 +136,7 @@ static void epaper_reset(void)
 static void epaper_spi_init(void) {
     static bool s_spi_initialized = false;
     if (s_spi_initialized && spi != NULL) {
-        epaper_gpio_init();
+        epaper_rst_1();
         return;
     }
 
@@ -132,27 +170,47 @@ static void epaper_spi_init(void) {
     s_spi_initialized = true;
 }
 
-#ifndef BOARD_EPD_BUSY_ACTIVE_LVL
-#define BOARD_EPD_BUSY_ACTIVE_LVL 1
-#endif
-
 /*
   Waiting for e-Paper idle.
 */
 static void epaper_readbusyh(void) {
     epd_pm_unlock();
     ESP_LOGI("EPD", "Waiting for e-Paper idle (pin=%d)...", ReadBusy);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    int timeout = 0;
-    while (ReadBusy == BOARD_EPD_BUSY_ACTIVE_LVL) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        timeout++;
-        if (timeout > 400) { // 4 seconds safety timeout
-            ESP_LOGW("EPD", "e-Paper busy timeout (pin=%d)", ReadBusy);
-            return;
-        }
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t deadline_us = start_us + 4000000LL;
+
+    vTaskDelay(pdMS_TO_TICKS(2));
+    if (ReadBusy != BOARD_EPD_BUSY_ACTIVE_LVL) {
+        ESP_LOGI("EPD", "e-Paper idle release (pin=%d, elapsed=%lld ms)",
+                 ReadBusy, (long long)((esp_timer_get_time() - start_us) / 1000));
+        return;
     }
-    ESP_LOGI("EPD", "e-Paper idle release (pin=%d, elapsed=%d ms)", ReadBusy, timeout * 10);
+
+    xSemaphoreTake(s_busy_sem, 0);
+    ESP_ERROR_CHECK(gpio_wakeup_enable((gpio_num_t)EPD_BUSY_PIN, EPD_BUSY_IDLE_INTR));
+
+    while (ReadBusy == BOARD_EPD_BUSY_ACTIVE_LVL) {
+        int64_t rem_us = deadline_us - esp_timer_get_time();
+        if (rem_us <= 0) {
+            break;
+        }
+        ESP_ERROR_CHECK(gpio_intr_enable((gpio_num_t)EPD_BUSY_PIN));
+        TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)((rem_us + 999) / 1000));
+        if (wait_ticks == 0) {
+            wait_ticks = 1;
+        }
+        xSemaphoreTake(s_busy_sem, wait_ticks);
+    }
+
+    ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_intr_disable((gpio_num_t)EPD_BUSY_PIN));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_wakeup_disable((gpio_num_t)EPD_BUSY_PIN));
+
+    if (ReadBusy == BOARD_EPD_BUSY_ACTIVE_LVL) {
+        ESP_LOGW("EPD", "e-Paper busy timeout (pin=%d)", ReadBusy);
+        return;
+    }
+    ESP_LOGI("EPD", "e-Paper idle release (pin=%d, elapsed=%lld ms)",
+             ReadBusy, (long long)((esp_timer_get_time() - start_us) / 1000));
 }
 
 static void spi_send_byte(uint8_t data) {
@@ -198,7 +256,8 @@ static void epaper_write_bytes(const uint8_t *Data, int len) {
     memset(&t, 0, sizeof(t));
     t.length    = 8 * len;
     t.tx_buffer = Data;
-    ret = spi_device_polling_transmit(spi, &t);
+    ret = (len >= 1000) ? spi_device_transmit(spi, &t)
+                        : spi_device_polling_transmit(spi, &t);
     assert(ret == ESP_OK);
     epaper_cs_1;
 }
@@ -479,10 +538,7 @@ void epaper_port_display_full(const uint8_t *Image) {
     epaper_SendCommand(0x3C);
     epaper_SendData(0x80);
 
-    epaper_SendCommand(0x22);
-    epaper_SendData(0xC0);
-    epaper_SendCommand(0x20);
-    epaper_readbusyh();
+    epd_pm_unlock();
 }
 
 void epaper_port_sleep(void) {
