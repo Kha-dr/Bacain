@@ -560,6 +560,13 @@ void power_mgr_enter_deep_sleep(uint32_t sleep_seconds)
     // Refresh battery voltage cache before deep sleep
     power_mgr_read_battery_mv();
 
+    wait_for_buttons_release();
+
+    board_power_pre_sleep();
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    // Configure wakeup sources after all vTaskDelay() calls: FreeRTOS tickless
+    // idle arms ESP_SLEEP_WAKEUP_TIMER during auto light sleep and leaves it set.
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
     uint64_t ext1_pins = 0;
@@ -614,10 +621,6 @@ void power_mgr_enter_deep_sleep(uint32_t sleep_seconds)
         }
     }
 
-    wait_for_buttons_release();
-
-    board_power_pre_sleep();
-    vTaskDelay(pdMS_TO_TICKS(50));
     gpio_deep_sleep_hold_en();
     esp_deep_sleep_start();
 }
